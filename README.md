@@ -23,6 +23,18 @@ A Mean Renko builder for MetaTrader 4. It writes bricks into an offline chart (`
 - `spread` holds flags: `1` = gap brick (no trade inside its body), `2` = built from H1/H4/... candles.
   `real_volume` keeps the raw tick count.
 
+## Brick size bar
+
+The builder runs in a thin bar below the source chart: `Brick [-] [size] [+] pips`, then the
+offline chart it feeds and its state (building, live with the brick count, or the reason it stopped).
+
+- `-` and `+` change the size by one pip (two points in `UNIT_POINTS`). The field takes any value.
+  Sizes are rounded up to an even number of points.
+- A new size rebuilds the offline file and refreshes the offline chart.
+- The chosen size is kept in a hidden chart object, so it is saved with the profile. Changing
+  `BrickSize` in the inputs replaces it.
+- Another program can set the size with `EventChartCustom(chart, 7301, points, 0, "")`.
+
 ## Layout
 
 - `mql4/` mirrors the terminal's `MQL4` folder. This repository is the source of truth.

@@ -3,12 +3,16 @@
 //|                                                     Internal use |
 //+------------------------------------------------------------------+
 #property copyright   "Internal use"
-#property version     "2.00"
+#property version     "2.10"
 #property description "Builds Mean Renko bricks into an offline chart (File > Open Offline)."
 #property description "Each brick opens at the middle of the previous brick and closes"
 #property description "when price moves strictly beyond open +/- brick size."
+#property description "The bar below the chart changes the brick size."
 #property strict
-#property indicator_chart_window
+#property indicator_separate_window
+#property indicator_height  28
+#property indicator_minimum 0
+#property indicator_maximum 1
 #property indicator_buffers 0
 
 #include <MeanRenko/Engine.mqh>
@@ -61,6 +65,8 @@ input int              RefreshMs      = 1000;      // Refresh of the forming bri
 #define BACKOFF_MAX_MS 60000
 #define CLOSED_REFRESH_MS 250
 #define GAP_SETTLE_MS  5000
+// EventChartCustom(chart, MR_EVENT_SET_BRICK, points, 0, "") sets the brick size from another program.
+#define MR_EVENT_SET_BRICK 7301
 
 #define ST_STARTING 0
 #define ST_LIVE     1
@@ -97,6 +103,14 @@ bool       g_dirty=false;
 bool       g_dirtyClosed=false;
 uint       g_lastRefresh=0;
 
+long       g_unitPts=1;
+long       g_inputPts=0;
+string     g_prefix;
+string     g_store;
+int        g_sub=-1;
+string     g_lastError="";
+string     g_status="";
+
 //+------------------------------------------------------------------+
 long   ToPts(const double price) { return (long)MathRound(price/_Point); }
 double ToPrice(const long pts) { return NormalizeDouble(pts*_Point,_Digits); }
@@ -118,8 +132,8 @@ int OnInit()
       Notify("MeanRenkoBuilder: MaxBricks must be at least 10 and RefreshMs at least 100.");
       return(INIT_PARAMETERS_INCORRECT);
      }
-   double unitPts=(BrickUnit==UNIT_POINTS) ? 1.0 : ((_Digits==3 || _Digits==5) ? 10.0 : 1.0);
-   long brick=(long)MathRound(BrickSize*unitPts);
+   g_unitPts=(BrickUnit==UNIT_POINTS) ? 1 : ((_Digits==3 || _Digits==5) ? 10 : 1);
+   long brick=(long)MathRound(BrickSize*g_unitPts);
    // Opens sit on the middle of the previous brick, so the brick must split into whole points
    // or every level drifts half a point off the price grid.
    if(brick%2!=0)
@@ -142,6 +156,13 @@ int OnInit()
       return(INIT_FAILED);
      }
 
+   g_prefix=StringFormat("MeanRenkoBuilder.M%d.",OfflinePeriod);
+   g_store=g_prefix+"brick";
+   g_inputPts=brick;
+   brick=StoredBrick(brick);
+   g_sub=-1;
+   g_status="";
+
    g_eng.Setup(brick);
    ArrayResize(g_ring,MaxBricks);
    g_state=ST_STARTING;
@@ -161,6 +182,12 @@ void OnDeinit(const int reason)
   {
    EventKillTimer();
    CloseFile();
+   // Empty when OnInit failed early, e.g. as a duplicate on the chart that owns this bar.
+   if(g_prefix=="")
+      return;
+   ObjectsDeleteAll(0,g_prefix+"ui.");
+   if(reason==REASON_REMOVE)
+      ObjectDelete(0,g_store);
   }
 
 //+------------------------------------------------------------------+
@@ -188,6 +215,7 @@ void Step()
    if(g_state==ST_LIVE)
       LiveUpdate();
    RefreshChart();
+   UpdatePanel();
   }
 
 //+------------------------------------------------------------------+
@@ -214,6 +242,7 @@ bool AnotherInstanceRuns()
 
 void Fail(const string msg,const bool permanent)
   {
+   g_lastError=msg;
    if(!g_alerted)
      {
       Notify("MeanRenkoBuilder: "+msg);
@@ -236,6 +265,7 @@ void Recovered()
       Print("MeanRenkoBuilder: recovered.");
    g_alerted=false;
    g_backoff=0;
+   g_lastError="";
   }
 
 //+------------------------------------------------------------------+
@@ -784,5 +814,183 @@ void RefreshChart()
    ChartSetSymbolPeriod(g_chartId,_Symbol,OfflinePeriod);
    g_dirty=false;
    g_dirtyClosed=false;
+  }
+
+//+------------------------------------------------------------------+
+//| Brick size bar                                                    |
+//+------------------------------------------------------------------+
+// The chosen size lives in a hidden chart object, so it is saved with the profile. It records
+// the input size it replaced, so a new BrickSize in the inputs takes over again.
+long StoredBrick(const long inputPts)
+  {
+   if(ObjectFind(0,g_store)>=0)
+     {
+      string parts[];
+      if(StringSplit(ObjectGetString(0,g_store,OBJPROP_TEXT),';',parts)==2 && StringToInteger(parts[0])==inputPts)
+        {
+         long pts=StringToInteger(parts[1]);
+         if(pts>=2 && pts%2==0)
+            return(pts);
+        }
+     }
+   SaveBrick(inputPts);
+   return(inputPts);
+  }
+
+void SaveBrick(const long pts)
+  {
+   if(ObjectFind(0,g_store)<0)
+     {
+      ObjectCreate(0,g_store,OBJ_LABEL,0,0,0);
+      ObjectSetInteger(0,g_store,OBJPROP_TIMEFRAMES,OBJ_NO_PERIODS);
+      ObjectSetInteger(0,g_store,OBJPROP_HIDDEN,true);
+      ObjectSetInteger(0,g_store,OBJPROP_SELECTABLE,false);
+     }
+   ObjectSetString(0,g_store,OBJPROP_TEXT,StringFormat("%d;%d",g_inputPts,pts));
+  }
+
+void ApplyBrick(long pts)
+  {
+   if(pts%2!=0)
+      pts++;
+   if(pts<2 || pts==g_eng.brick)
+     {
+      g_status="";
+      UpdatePanel(true);
+      return;
+     }
+   SaveBrick(pts);
+   CloseFile();
+   g_eng.Setup(pts);
+   g_state=ST_STARTING;
+   g_dataTries=0;
+   g_backoff=0;
+   g_alerted=false;
+   g_lastError="";
+   g_nextTry=GetTickCount();
+   PrintFormat("MeanRenkoBuilder: %s M%d brick set to %d points.",_Symbol,OfflinePeriod,pts);
+   // The rebuild runs on the next timer tick, so the bar shows "building" first.
+   UpdatePanel(true);
+  }
+
+long StepPts() { return g_unitPts>=2 ? g_unitPts : 2; }
+
+string FormatBrick(const long pts)
+  {
+   return(g_unitPts==1 ? IntegerToString(pts) : DoubleToString((double)pts/g_unitPts,1));
+  }
+
+string StatusText()
+  {
+   string where=StringFormat("offline %s,M%d",_Symbol,OfflinePeriod);
+   if(g_state==ST_LIVE)
+      return(StringFormat("%s  |  live  |  %d bricks",where,g_ringCount));
+   if(g_state==ST_STOPPED)
+      return(where+"  |  stopped: "+g_lastError);
+   if(g_lastError!="")
+      return(where+"  |  retrying: "+g_lastError);
+   return(where+"  |  building...");
+  }
+
+void PanelPlace(const string name,const int x,const int y)
+  {
+   ObjectSetInteger(0,name,OBJPROP_CORNER,CORNER_LEFT_UPPER);
+   ObjectSetInteger(0,name,OBJPROP_XDISTANCE,x);
+   ObjectSetInteger(0,name,OBJPROP_YDISTANCE,y);
+   ObjectSetInteger(0,name,OBJPROP_SELECTABLE,false);
+   ObjectSetInteger(0,name,OBJPROP_HIDDEN,true);
+   ObjectSetString(0,name,OBJPROP_FONT,"Tahoma");
+   ObjectSetInteger(0,name,OBJPROP_FONTSIZE,9);
+  }
+
+void PanelLabel(const string id,const int x,const string text,const color clr)
+  {
+   string name=g_prefix+id;
+   ObjectCreate(0,name,OBJ_LABEL,g_sub,0,0);
+   PanelPlace(name,x,7);
+   ObjectSetString(0,name,OBJPROP_TEXT,text);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,clr);
+  }
+
+void PanelBox(const string id,const ENUM_OBJECT type,const int x,const int w,const string text)
+  {
+   string name=g_prefix+id;
+   ObjectCreate(0,name,type,g_sub,0,0);
+   PanelPlace(name,x,4);
+   ObjectSetInteger(0,name,OBJPROP_XSIZE,w);
+   ObjectSetInteger(0,name,OBJPROP_YSIZE,20);
+   ObjectSetString(0,name,OBJPROP_TEXT,text);
+   ObjectSetInteger(0,name,OBJPROP_COLOR,clrBlack);
+   ObjectSetInteger(0,name,OBJPROP_BGCOLOR,type==OBJ_EDIT ? clrWhite : clrGainsboro);
+   ObjectSetInteger(0,name,OBJPROP_BORDER_COLOR,clrDarkGray);
+   if(type==OBJ_EDIT)
+     {
+      ObjectSetInteger(0,name,OBJPROP_ALIGN,ALIGN_CENTER);
+      ObjectSetInteger(0,name,OBJPROP_READONLY,false);
+     }
+  }
+
+void BuildPanel()
+  {
+   ObjectsDeleteAll(0,g_prefix+"ui.");
+   color fg=(color)ChartGetInteger(0,CHART_COLOR_FOREGROUND);
+   uint w=0,h=0;
+   TextSetFont("Tahoma",-80);
+   TextGetSize(g_name,w,h);
+   int x=(int)w+24;
+   PanelLabel("ui.title",x,"Brick",fg);
+   x+=38;
+   PanelBox("ui.minus",OBJ_BUTTON,x,22,"-");
+   x+=24;
+   PanelBox("ui.size",OBJ_EDIT,x,52,FormatBrick(g_eng.brick));
+   x+=54;
+   PanelBox("ui.plus",OBJ_BUTTON,x,22,"+");
+   x+=30;
+   PanelLabel("ui.unit",x,BrickUnit==UNIT_POINTS ? "points" : "pips",fg);
+   x+=48;
+   PanelLabel("ui.status",x,"",fg);
+   g_status="";
+  }
+
+void UpdatePanel(const bool sizeChanged=false)
+  {
+   if(g_sub<0)
+     {
+      g_sub=ChartWindowFind();
+      if(g_sub<0)
+         return;
+      BuildPanel();
+     }
+   string status=StatusText();
+   if(!sizeChanged && status==g_status)
+      return;
+   g_status=status;
+   if(sizeChanged)
+      ObjectSetString(0,g_prefix+"ui.size",OBJPROP_TEXT,FormatBrick(g_eng.brick));
+   ObjectSetString(0,g_prefix+"ui.status",OBJPROP_TEXT,status);
+   ChartRedraw();
+  }
+
+void OnChartEvent(const int id,const long &lparam,const double &dparam,const string &sparam)
+  {
+   if(id==CHARTEVENT_CUSTOM+MR_EVENT_SET_BRICK)
+     {
+      ApplyBrick(lparam);
+      return;
+     }
+   if(id==CHARTEVENT_OBJECT_CLICK && (sparam==g_prefix+"ui.minus" || sparam==g_prefix+"ui.plus"))
+     {
+      ObjectSetInteger(0,sparam,OBJPROP_STATE,false);
+      long pts=(sparam==g_prefix+"ui.plus") ? g_eng.brick+StepPts() : g_eng.brick-StepPts();
+      ApplyBrick(pts>=2 ? pts : g_eng.brick);
+      return;
+     }
+   if(id==CHARTEVENT_OBJECT_ENDEDIT && sparam==g_prefix+"ui.size")
+     {
+      string text=ObjectGetString(0,sparam,OBJPROP_TEXT);
+      StringReplace(text,",",".");
+      double value=StringToDouble(text);
+      ApplyBrick(value>0 ? (long)MathRound(value*g_unitPts) : 0);
+     }
   }
 //+------------------------------------------------------------------+
