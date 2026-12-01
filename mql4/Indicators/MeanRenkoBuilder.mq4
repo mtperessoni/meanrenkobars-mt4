@@ -67,6 +67,8 @@ input int              RefreshMs      = 1000;      // Refresh of the forming bri
 #define GAP_SETTLE_MS  5000
 // EventChartCustom(chart, MR_EVENT_SET_BRICK, points, 0, "") sets the brick size from another program.
 #define MR_EVENT_SET_BRICK 7301
+// EventChartCustom(chart, MR_EVENT_OPEN_CHART, 0, 0, "") opens or brings up the offline chart.
+#define MR_EVENT_OPEN_CHART 7302
 
 #define ST_STARTING 0
 #define ST_LIVE     1
@@ -785,16 +787,43 @@ void FindChart()
      {
       if(ChartSymbol(id)==_Symbol && ChartPeriod(id)==OfflinePeriod && ChartGetInteger(id,CHART_IS_OFFLINE)!=0)
         {
-         g_chartId=id;
-         if(CandleMode)
-            ChartSetInteger(id,CHART_MODE,CHART_CANDLES);
-         ChartSetInteger(id,CHART_AUTOSCROLL,true);
-         ChartSetInteger(id,CHART_SHIFT,true);
-         ChartNavigate(id,CHART_END);
+         ConfigureChart(id);
          return;
         }
       id=ChartNext(id);
      }
+  }
+
+void ConfigureChart(const long id)
+  {
+   g_chartId=id;
+   if(CandleMode)
+      ChartSetInteger(id,CHART_MODE,CHART_CANDLES);
+   ChartSetInteger(id,CHART_AUTOSCROLL,true);
+   ChartSetInteger(id,CHART_SHIFT,true);
+   ChartNavigate(id,CHART_END);
+  }
+
+// ChartOpen with a non-standard period opens the history file as an offline chart.
+void OpenOfflineChart()
+  {
+   if(g_state!=ST_LIVE)
+      return;
+   if(g_chartId>=0 && ChartPeriod(g_chartId)!=OfflinePeriod)
+      g_chartId=-1;
+   if(g_chartId<0)
+      FindChart();
+   if(g_chartId<0)
+     {
+      long id=ChartOpen(_Symbol,(ENUM_TIMEFRAMES)OfflinePeriod);
+      if(id<=0)
+        {
+         PrintFormat("MeanRenkoBuilder: cannot open %s,M%d (error %d).",_Symbol,OfflinePeriod,GetLastError());
+         return;
+        }
+      ConfigureChart(id);
+     }
+   ChartSetInteger(g_chartId,CHART_BRING_TO_TOP,true);
   }
 
 void RefreshChart()
@@ -948,6 +977,8 @@ void BuildPanel()
    x+=30;
    PanelLabel("ui.unit",x,BrickUnit==UNIT_POINTS ? "points" : "pips",fg);
    x+=48;
+   PanelBox("ui.open",OBJ_BUTTON,x,78,"Open chart");
+   x+=88;
    PanelLabel("ui.status",x,"",fg);
    g_status="";
   }
@@ -976,6 +1007,17 @@ void OnChartEvent(const int id,const long &lparam,const double &dparam,const str
    if(id==CHARTEVENT_CUSTOM+MR_EVENT_SET_BRICK)
      {
       ApplyBrick(lparam);
+      return;
+     }
+   if(id==CHARTEVENT_CUSTOM+MR_EVENT_OPEN_CHART)
+     {
+      OpenOfflineChart();
+      return;
+     }
+   if(id==CHARTEVENT_OBJECT_CLICK && sparam==g_prefix+"ui.open")
+     {
+      ObjectSetInteger(0,sparam,OBJPROP_STATE,false);
+      OpenOfflineChart();
       return;
      }
    if(id==CHARTEVENT_OBJECT_CLICK && (sparam==g_prefix+"ui.minus" || sparam==g_prefix+"ui.plus"))

@@ -33,7 +33,9 @@ offline chart it feeds and its state (building, live with the brick count, or th
 - A new size rebuilds the offline file and refreshes the offline chart.
 - The chosen size is kept in a hidden chart object, so it is saved with the profile. Changing
   `BrickSize` in the inputs replaces it.
-- Another program can set the size with `EventChartCustom(chart, 7301, points, 0, "")`.
+- `Open chart` opens the offline chart, or brings it to the front when it is already open.
+- Another program can set the size with `EventChartCustom(chart, 7301, points, 0, "")` and
+  open the offline chart with `EventChartCustom(chart, 7302, 0, 0, "")`.
 
 ## Layout
 
